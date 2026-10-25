@@ -47,6 +47,9 @@ func (a *app) launch(args []string) error {
 	if err := a.waitForApplication(10*time.Second, registeredApplicationPaths, validApplicationReplacement); err != nil {
 		return err
 	}
+	if err := a.refreshExistingApplication(registeredApplicationPaths, applicationPackageVersion, applicationPresent); err != nil {
+		return err
+	}
 	if e := a.ensure(); e != nil {
 		return e
 	}

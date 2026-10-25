@@ -113,34 +113,39 @@ func registeredApplicationPaths() []string {
 // Existing explicitly configured applications retain their previous semantics;
 // automatic replacement additionally requires a registered path and this layout.
 func validApplicationReplacement(path string) bool {
+	_, ok := applicationPackageVersion(path)
+	return ok
+}
+
+func applicationPackageVersion(path string) (string, bool) {
 	if !localApplicationPath(path) {
-		return false
+		return "", false
 	}
 	exe, err := pe.Open(path)
 	if err != nil {
-		return false
+		return "", false
 	}
 	machine := exe.FileHeader.Machine
 	exe.Close()
 	if machine != pe.IMAGE_FILE_MACHINE_AMD64 && machine != pe.IMAGE_FILE_MACHINE_I386 {
-		return false
+		return "", false
 	}
 	archive, err := os.Open(filepath.Join(filepath.Dir(path), "resources", "app.asar"))
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer archive.Close()
 	var prefix [16]byte
 	if _, err = io.ReadFull(archive, prefix[:]); err != nil {
-		return false
+		return "", false
 	}
 	headerBytes := binary.LittleEndian.Uint32(prefix[12:])
 	if headerBytes == 0 || headerBytes > 4<<20 {
-		return false
+		return "", false
 	}
 	header := make([]byte, headerBytes)
 	if _, err = io.ReadFull(archive, header); err != nil {
-		return false
+		return "", false
 	}
 	var files struct {
 		Files map[string]struct {
@@ -151,24 +156,26 @@ func validApplicationReplacement(path string) bool {
 		} `json:"files"`
 	}
 	if json.Unmarshal(header, &files) != nil {
-		return false
+		return "", false
 	}
 	entry, ok := files.Files["package.json"]
 	offset, err := strconv.ParseInt(entry.Offset, 10, 64)
 	base := int64(8) + int64(binary.LittleEndian.Uint32(prefix[4:]))
 	info, statErr := archive.Stat()
 	if !ok || err != nil || statErr != nil || entry.Unpacked || entry.Link != "" || entry.Size <= 0 || entry.Size > 64<<10 || offset < 0 || base < 16+int64(headerBytes) || base > info.Size() || offset > info.Size()-base || entry.Size > info.Size()-base-offset {
-		return false
+		return "", false
 	}
 	data := make([]byte, entry.Size)
 	if _, err = archive.ReadAt(data, base+offset); err != nil {
-		return false
+		return "", false
 	}
 	var identity struct {
 		Name        string `json:"name"`
 		ProductName string `json:"productName"`
+		Version     string `json:"version"`
 	}
-	return json.Unmarshal(data, &identity) == nil && strings.EqualFold(identity.Name, "antigravity") && strings.EqualFold(identity.ProductName, "Antigravity")
+	valid := json.Unmarshal(data, &identity) == nil && strings.EqualFold(identity.Name, "antigravity") && strings.EqualFold(identity.ProductName, "Antigravity")
+	return identity.Version, valid
 }
 
 func selectApplicationReplacement(paths []string, validate func(string) bool) (string, error) {
@@ -286,5 +293,10 @@ $instances=@(Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" | Wh
 		}
 	}
 	result := map[string]any{"revision": revision, "application": a.cfg.Application, "application_exists": imageErr == nil, "application_update_grace_seconds": int(applicationUpdateGrace / time.Second), "registered_candidates": validPaths, "process_query_ok": queryOK, "process_check": processes, "proxy_environment_verified": false, "interpretation": "A matching proxy argument confirms launcher-style Chromium configuration; absence does not prove inherited proxy environment is missing. Save work and relaunch through Antigravity (System Proxy) when in doubt; no application is terminated automatically."}
+	version, _ := applicationPackageVersion(a.cfg.Application)
+	successor, reason := applicationSuccessor(a.cfg.Application, registeredApplicationPaths(), applicationPackageVersion)
+	result["application_package_version"] = version
+	result["registered_successor"] = successor
+	result["successor_selection_reason"] = reason
 	return json.NewEncoder(os.Stdout).Encode(result)
 }

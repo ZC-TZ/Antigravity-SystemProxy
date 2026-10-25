@@ -282,6 +282,21 @@ func (a *app) followApplication() error {
 			}
 			now := time.Now()
 			present, scanErr := applicationPresent(image)
+			// The launcher can select a newer registered install even while
+			// the obsolete image remains on disk. Adopt that path only after
+			// the previous process generation has completely exited.
+			if !present && scanErr == nil && !now.Before(nextPathCheck) {
+				fresh, loadErr := loadApp()
+				if loadErr == nil && fresh.cfg.Port == a.cfg.Port && !strings.EqualFold(fresh.cfg.Application, a.cfg.Application) {
+					a.cfg.Application = fresh.cfg.Application
+					image = canonical(a.cfg.Application)
+					present, scanErr = applicationPresent(image)
+					lifetime = applicationLifetime{}
+				}
+				if !lifetime.canRecoverApplicationPath(now) {
+					nextPathCheck = now.Add(10 * time.Second)
+				}
+			}
 			_, pathErr := os.Stat(image)
 			missing := os.IsNotExist(pathErr)
 			if !present && scanErr == nil && missing && lifetime.canRecoverApplicationPath(now) && !now.Before(nextPathCheck) {
