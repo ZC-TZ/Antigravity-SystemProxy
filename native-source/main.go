@@ -77,6 +77,9 @@ func logFile(root, name string) {
 }
 
 func run() error {
+	if len(os.Args) == 2 && os.Args[1] == "--discover-application" {
+		return discoverApplications()
+	}
 	if len(os.Args) == 3 && os.Args[1] == "--resolve-dir" {
 		fmt.Println(canonical(os.Args[2]))
 		return nil

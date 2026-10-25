@@ -75,6 +75,15 @@ func registeredApplicationPaths() []string {
 	var paths []string
 	for _, hive := range []syscall.Handle{syscall.HKEY_CURRENT_USER, syscall.HKEY_LOCAL_MACHINE} {
 		for _, view := range []uint32{0x100, 0x200} {
+			// App Paths also covers installers which omit Uninstall's
+			// InstallLocation. Query both registry views without executing data.
+			var appKey syscall.Handle
+			if syscall.RegOpenKeyEx(hive, wide(`Software\Microsoft\Windows\CurrentVersion\App Paths\Antigravity.exe`), 0, 0x20019|view, &appKey) == nil {
+				if path := applicationIconPath(registryApplicationValue(appKey, "")); path != "" {
+					paths = append(paths, path)
+				}
+				syscall.RegCloseKey(appKey)
+			}
 			var key syscall.Handle
 			if syscall.RegOpenKeyEx(hive, wide(`Software\Microsoft\Windows\CurrentVersion\Uninstall`), 0, 0x20019|view, &key) != nil {
 				continue
@@ -107,6 +116,20 @@ func registeredApplicationPaths() []string {
 		}
 	}
 	return paths
+}
+
+func discoverApplications() error {
+	paths := []string{}
+	seen := map[string]bool{}
+	for _, path := range registeredApplicationPaths() {
+		path = canonical(path)
+		key := strings.ToLower(path)
+		if !seen[key] && validApplicationReplacement(path) {
+			seen[key] = true
+			paths = append(paths, path)
+		}
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"applications": paths})
 }
 
 // Package identity is a compatibility check, not a signature or trust boundary.

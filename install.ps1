@@ -296,8 +296,11 @@ $guardHash = [Security.Cryptography.SHA256]::Create()
 try { $guardKey = [BitConverter]::ToString($guardHash.ComputeHash([Text.Encoding]::UTF8.GetBytes($installRoot.ToLowerInvariant()))).Replace('-','') } finally { $guardHash.Dispose() }
 $installGuard = New-Object Threading.Mutex($false,('Local\AntigravitySystemProxy-install-' + $guardKey))
 $guardHeld = $false
+$reservedListener = $null
 try {
-    try { $guardHeld = $installGuard.WaitOne(0) } catch [Threading.AbandonedMutexException] { $guardHeld = $true }
+    # The lifetime monitor briefly uses this mutex too. Wait through its short
+    # observation instead of misreporting a concurrent installer immediately.
+    try { $guardHeld = $installGuard.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $guardHeld = $true }
     if (-not $guardHeld) { throw 'Another installer is already working on this installation.' }
     $pendingUpgrade = Join-Path $installRoot 'upgrade-pending'
     if (Test-Path -LiteralPath $pendingUpgrade) {
@@ -306,6 +309,13 @@ try {
         Write-Host 'Recovered the previous interrupted upgrade before continuing.'
     }
 $appCandidates = @()
+$applicationChoiceRequired = $false
+$oldConfig = $null
+# Preserve the existing port independently of an explicit application path.
+if (Test-Path -LiteralPath $installedConfig) {
+    $oldConfig = Get-Content -LiteralPath $installedConfig -Raw | ConvertFrom-Json
+    if (-not $PSBoundParameters.ContainsKey('Port') -and $oldConfig.port) { $Port = [int]$oldConfig.port }
+}
 if ($AntigravityPath) {
     if (-not (Test-Path -LiteralPath $AntigravityPath -PathType Leaf)) { throw 'Specified Antigravity executable does not exist.' }
     $appCandidates += [IO.Path]::GetFullPath($AntigravityPath)
@@ -315,7 +325,15 @@ if ($AntigravityPath) {
         $appCandidates += $oldConfig.application
         if (-not $PSBoundParameters.ContainsKey('Port') -and $oldConfig.port) { $Port = [int]$oldConfig.port }
     }
-    $appCandidates += @(Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ExecutablePath)
+    $runningApplications = @(Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ExecutablePath | Where-Object { $_ } | Select-Object -Unique)
+    $appCandidates += $runningApplications
+    # Native discovery reads both registry views, App Paths and bounded package
+    # identity metadata. It does not create state or start the application.
+    $discovery = (& $sourceNative --discover-application | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Application discovery failed. Extract the complete package.' }
+    $knownApplication = $oldConfig -and $oldConfig.application -and (Test-Path -LiteralPath $oldConfig.application -PathType Leaf)
+    if (@($discovery.applications).Count -gt 1 -and -not $knownApplication -and $runningApplications.Count -ne 1) { $applicationChoiceRequired = $true }
+    $appCandidates += @($discovery.applications)
     foreach ($folder in @($personalFolders + @([Environment]::GetFolderPath('CommonPrograms'),[Environment]::GetFolderPath('CommonDesktopDirectory')))) {
         if ($folder -and (Test-Path -LiteralPath $folder)) {
             foreach ($link in @(Get-ChildItem -LiteralPath $folder -Filter '*Antigravity*.lnk' -Recurse -File -ErrorAction SilentlyContinue)) { $appCandidates += $shellObject.CreateShortcut($link.FullName).TargetPath }
@@ -340,9 +358,19 @@ if ($AntigravityPath) {
 }
 $appExe = $null
 foreach ($candidate in $appCandidates) {
-    if ($candidate -and [IO.Path]::GetFileName($candidate) -eq 'Antigravity.exe' -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $appExe = [IO.Path]::GetFullPath($candidate); break }
+    if (-not $applicationChoiceRequired -and $candidate -and [IO.Path]::GetFileName($candidate) -eq 'Antigravity.exe' -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $appExe = [IO.Path]::GetFullPath($candidate); break }
 }
-if (-not $appExe) { throw 'Could not locate Antigravity.exe. Pass -AntigravityPath "D:\path\Antigravity.exe".' }
+if (-not $appExe -and -not $InspectOnly -and [Environment]::UserInteractive) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $picker = New-Object System.Windows.Forms.OpenFileDialog
+    try {
+        $picker.Title = 'Locate Antigravity.exe'
+        $picker.Filter = 'Antigravity executable (Antigravity.exe)|Antigravity.exe'
+        $picker.CheckFileExists = $true
+        if ($picker.ShowDialog() -eq [Windows.Forms.DialogResult]::OK -and [IO.Path]::GetFileName($picker.FileName) -eq 'Antigravity.exe') { $appExe = $picker.FileName }
+    } finally { $picker.Dispose() }
+}
+if (-not $appExe) { throw 'Could not select a unique Antigravity.exe. Install Antigravity first, or rerun and select its executable in the file picker; unattended installs can use -AntigravityPath.' }
 # Never import a delivery-folder manifest: paths and backups belong to one computer.
 $originals = @()
 if (Test-Path -LiteralPath $installedManifest) {
@@ -375,9 +403,12 @@ foreach ($folder in $personalFolders) {
 }
 $linkPaths = @($linkPaths | Select-Object -Unique)
 foreach ($path in $linkPaths) { if (-not (Test-PersonalShortcut $path)) { throw 'Shortcut path is outside this Windows profile.' } }
+$reservedListener = $null
+$portSelection = 'requested_or_preserved'
 $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback,$Port)
+$listener.ExclusiveAddressUse = $true
 $portAvailable = $false
-try { $listener.Start(); $portAvailable = $true } catch { } finally { $listener.Stop() }
+try { $listener.Start(); $portAvailable = $true; $reservedListener = $listener } catch { $listener.Stop() }
 if (-not $portAvailable) {
     try {
         $controlRecord = $null
@@ -397,7 +428,20 @@ if (-not $portAvailable) {
         $reader = New-Object IO.StreamReader($response.GetResponseStream())
         try { $marker = $reader.ReadToEnd() } finally { $reader.Dispose(); $response.Dispose() }
         if ($marker -ne 'Antigravity-SystemProxy-v5') { throw 'Different service' }
-    } catch { throw ('Port ' + $Port + ' is occupied by another service. Pass -Port with an available port.') }
+    } catch {
+        if ($PSBoundParameters.ContainsKey('Port')) { throw ('Explicit port ' + $Port + ' is occupied by another service or unavailable. Omit -Port to select one automatically.') }
+        if (Test-Path -LiteralPath $installedConfig) {
+            $instances = @(Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" -ErrorAction Stop | Where-Object { -not $_.ExecutablePath -or $_.ExecutablePath -eq $appExe -or $_.ExecutablePath -eq $oldConfig.application })
+            if ($instances.Count -gt 0) { throw 'Close Antigravity, then rerun install.cmd to automatically resolve the port conflict.' }
+        }
+        # Ask Windows for a free loopback port and reserve it until the entry
+        # starts. Never terminate the foreign service occupying the old port.
+        $reservedListener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback,0)
+        $reservedListener.ExclusiveAddressUse = $true
+        $reservedListener.Start()
+        $Port = $reservedListener.LocalEndpoint.Port
+        $portSelection = 'automatic_conflict_recovery'
+    }
 }
 $configToWrite = @{application=$appExe;port=$Port}
 if (Test-Path -LiteralPath $installedConfig) {
@@ -409,7 +453,7 @@ if (Test-Path -LiteralPath $installedConfig) {
 # Check the candidate binary and configuration before changing backups, shortcuts,
 # or the running worker. The check performs no outbound network requests.
 Assert-NativeConfiguration $configToWrite $installRoot
-$plan = [pscustomobject]@{Application=$appExe;Engine='Go native / no Python required';InstallDirectory=$installRoot;Port=$Port;Shortcuts=$linkPaths;ExistingBackups=$originals.Count;EntryRestartRequested=[bool]$RestartEntry}
+$plan = [pscustomobject]@{Application=$appExe;Engine='Go native / no Python required';InstallDirectory=$installRoot;Port=$Port;PortSelection=$portSelection;Shortcuts=$linkPaths;ExistingBackups=$originals.Count;EntryRestartRequested=[bool]$RestartEntry}
 if ($InspectOnly) { $plan | ConvertTo-Json -Depth 5; exit 0 }
 foreach ($name in @($nativeName,'restore-shortcuts.ps1','README.md')) {
     if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot $name) -PathType Leaf)) { throw ('Package file is missing: ' + $name) }
@@ -514,6 +558,7 @@ foreach ($entry in $newManifest) {
     if ($shortcut.Arguments) { $proxyRelaunch += ' ' + $shortcut.Arguments }
     Set-ProxyShortcutIdentity $entry.Path $proxyAppId $proxyRelaunch
 }
+if ($reservedListener) { $reservedListener.Stop(); $reservedListener = $null }
 if ($seamless) {
     & $installedNative --upgrade $installedNative | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Seamless upgrade was not confirmed. Existing connections retained; inspect diagnostics before retrying.' }
@@ -551,6 +596,7 @@ if ($upgradeCommitted) {
 $plan | ConvertTo-Json -Depth 5
 Write-Host 'Installed for the current Windows user. Close and reopen Antigravity after first install or changing the proxy port.'
 } finally {
+    if ($reservedListener) { $reservedListener.Stop() }
     if ($guardHeld) { $installGuard.ReleaseMutex() }
     $installGuard.Dispose()
 }

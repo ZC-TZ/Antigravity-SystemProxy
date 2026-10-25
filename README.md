@@ -2,7 +2,7 @@
 
 **下载安装包：** [最新 Windows 安装包](https://github.com/ZC-TZ/Antigravity-SystemProxy/releases/latest/download/Antigravity-SystemProxy-Windows.zip)（完整解压后运行 `install.cmd`）。
 
-让 Antigravity 在开启 Windows 系统代理时使用代理，关闭系统代理时直接连接。当前版本：**v5.29**，适用于 **Windows 10/11 x64**。
+让 Antigravity 在开启 Windows 系统代理时使用代理，关闭系统代理时直接连接。当前版本：**v5.30**，适用于 **Windows 10/11 x64**。
 
 **首次使用只需：完整解压安装包 → 退出 Antigravity → 在文件资源管理器中双击 `install.cmd` → 从 `Antigravity (System Proxy)` 启动。**
 
@@ -50,15 +50,19 @@
 
 ### 安装器会做什么
 
-- 检测 Antigravity 的程序位置，并安装当前用户使用的启动器与转发服务。
+- 从已有配置、运行实例、Windows 32/64 位安装登记、App Paths、快捷方式和常见目录检测 Antigravity；确实找不到或存在多安装歧义时，弹出文件选择窗口。
 - 备份已有的受管快捷方式，创建桌面和开始菜单中的独立代理入口。
-- 检查本机端口与运行配置，不修改 Antigravity 二进制或安装目标 HTTPS 解密证书。
+- 保留已有端口；默认端口冲突时自动选择空闲端口并保存配置。不修改 Antigravity 二进制或安装目标 HTTPS 解密证书。
 
 安装目录通常为 `%LOCALAPPDATA%\AntigravitySystemProxy`；已有安装也可能位于之前宿主的实际数据目录。**以代理快捷方式“属性 → 目标”所在的目录为准**，不要照搬其他电脑的路径。
 
 ### 找不到 Antigravity 或端口冲突
 
-默认安装会自动寻找应用。确实找不到时，在文件资源管理器中打开解压目录，再在该目录打开 Windows PowerShell，运行：
+通常双击 `install.cmd` 即可：安装器自动寻找应用；找不到或无法确定时，在弹出的文件选择窗口选择 `Antigravity.exe`，不需要手工输入命令。若尚未安装 Antigravity，请先安装它。
+
+默认端口被占用时，安装器自动选择空闲端口，并同步保存配置供以后启动使用，不需要修改代理软件。如果已有 Antigravity 正在运行、迁移端口会影响它，只需完全退出应用，再双击 `install.cmd`。不要结束占用端口的其他软件。
+
+以下命令供自定义或无人值守安装使用：在解压目录打开 Windows PowerShell，运行：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -AntigravityPath "D:\Apps\Antigravity\Antigravity.exe"
@@ -66,7 +70,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Antigravi
 
 把示例路径替换为自己的 **Antigravity.exe 文件路径**。中文、空格和单引号路径受支持；复制整行时不要省略路径两边的双引号。
 
-如果只想查看安装计划，在命令末尾加 `-InspectOnly`；这不会执行安装。默认本机入口端口是 `17891`；如果报端口冲突，可在安装命令末尾加 `-Port 17892`，由安装器同步更新快捷方式和配置。
+如果只想查看安装计划，在命令末尾加 `-InspectOnly`；这不会执行安装，也不会弹出文件选择窗口。默认优先使用 `17891`，冲突时自动选择其他端口；计划显示的自动端口仅供预览，实际安装可能选择另一个。需要固定端口时才加 `-Port 17892`，此时若端口不可用会报错；去掉 `-Port` 即可恢复自动处理。程序启动后发生新的端口占用不会自动搬迁正在使用的连接，退出应用并重跑安装器可修复配置。
 
 ## 日常使用与自动退出
 
@@ -129,7 +133,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Antigravi
 | 点击“最近添加 / 最近使用”后不走代理 | 这些可能是官方历史条目。完全退出后改用明确命名的代理入口，不靠图标相同判断 |
 | 提示快捷方式所指向的程序已更改或移动 | 等应用更新完成，确认 Antigravity.exe 存在；从完整交付目录重新安装，必要时用 `-AntigravityPath` 指定新位置 |
 | 提示 `redirected` 或要求从 File Explorer 运行 | 关闭当前安装窗口，直接在 Windows 文件资源管理器中双击 `install.cmd`，不要从会重定向 AppData 的工具宿主运行 |
-| 找不到应用 | 使用前面的自定义程序路径安装命令 |
+| 找不到应用 | 重跑 `install.cmd`，在文件选择窗口选择 `Antigravity.exe`；尚未安装应用时先安装它 |
 | 提示端口被占用 | 用安装命令的 `-Port` 选择其他端口；不要随意结束未知占用进程 |
 | 状态正常，但登录或模型请求失败 | 检查代理软件、节点、系统代理、账号和远端服务；本机就绪不等于远端请求成功 |
 | 应用一直卡在启动画面 | 先排除应用仍在更新，再完全退出并从代理入口重开；无效时收集下面的诊断资料 |
