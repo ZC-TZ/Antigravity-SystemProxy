@@ -39,7 +39,10 @@ func proxyEntries(server string) (map[string]string, bool, error) {
 }
 
 func wildcard(pattern, host string) bool {
-	pattern, host = strings.ToLower(pattern), strings.ToLower(host)
+	return matchLower(strings.ToLower(pattern), strings.ToLower(host))
+}
+
+func matchLower(pattern, host string) bool {
 	i, j, star, retry := 0, 0, -1, 0
 	for j < len(host) {
 		switch {
@@ -69,26 +72,19 @@ func wildcard(pattern, host string) bool {
 }
 
 func choose(s Settings, host, scheme string, localPort int, additionalPorts ...int) (*url.URL, error) {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	if !s.Enabled || host == "localhost" {
+	if !s.Enabled {
 		return nil, nil
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+	var bypass bypassRules
+	bypass.compile(s.Bypass)
+	if bypass.matches(host, scheme) {
 		return nil, nil
 	}
-	for _, pattern := range strings.Split(s.Bypass, ";") {
-		pattern = strings.TrimSpace(pattern)
-		if pattern == "" {
-			continue
-		}
-		if strings.EqualFold(pattern, "<local>") && !strings.ContainsAny(host, ".:") {
-			return nil, nil
-		}
-		if wildcard(pattern, host) {
-			return nil, nil
-		}
-	}
-	server := strings.TrimSpace(s.Server)
+	return parseUpstream(s.Server, scheme, localPort, additionalPorts...)
+}
+
+func parseUpstream(raw, scheme string, localPort int, additionalPorts ...int) (*url.URL, error) {
+	server := strings.TrimSpace(raw)
 	if server == "" {
 		return nil, errors.New("system proxy enabled without an address")
 	}
@@ -97,11 +93,30 @@ func choose(s Settings, host, scheme string, localPort int, additionalPorts ...i
 		return nil, parseErr
 	}
 	if mapped {
+		if v, ok := entries[scheme]; ok && v == "" {
+			return nil, errors.New("empty proxy protocol entry")
+		}
 		server = entries[scheme]
 		if server == "" {
+			for key := range entries {
+				if key != "socks" && strings.HasPrefix(key, "socks") {
+					return nil, errors.New("unsupported SOCKS mapping key")
+				}
+			}
+			if v, ok := entries["socks"]; ok && v == "" {
+				return nil, errors.New("empty SOCKS entry")
+			}
 			server = entries["socks"]
 			if server != "" && !strings.Contains(server, "://") {
-				return nil, errors.New("SOCKS version is ambiguous; use socks5://")
+				server = "socks5://" + server
+			}
+			if server != "" {
+				protocol, _, _ := strings.Cut(server, "://")
+				switch strings.ToLower(protocol) {
+				case "socks", "socks5", "socks5h":
+				default:
+					return nil, errors.New("non-SOCKS proxy in SOCKS mapping")
+				}
 			}
 		}
 		if server == "" {
@@ -120,6 +135,15 @@ func choose(s Settings, host, scheme string, localPort int, additionalPorts ...i
 		return nil, errors.New("invalid proxy address")
 	}
 	var defaultPort string
+	if strings.EqualFold(u.Scheme, "socks") {
+		u.Scheme = "socks5"
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("empty proxy port")
+	}
+	if strings.Contains(u.Hostname(), ":") && !strings.HasPrefix(u.Host, "[") {
+		return nil, errors.New("IPv6 proxy must be bracketed")
+	}
 	switch strings.ToLower(u.Scheme) {
 	case "http":
 		defaultPort = "80"
@@ -160,7 +184,7 @@ func choose(s Settings, host, scheme string, localPort int, additionalPorts ...i
 	for _, p := range additionalPorts {
 		isLocalPort = isLocalPort || port == p
 	}
-	if isLocalPort && (h == "localhost" || (net.ParseIP(h) != nil && net.ParseIP(h).IsLoopback())) {
+	if isLocalPort && loopbackHost(h) {
 		return nil, errors.New("proxy loop")
 	}
 	u.Host = net.JoinHostPort(h, p)
@@ -174,6 +198,15 @@ func routeKey(u *url.URL) string {
 		return "DIRECT"
 	}
 	return u.String()
+}
+
+func sameCompiledRoute(before, after *routeTable, dest destination) bool {
+	u, e := before.choose(dest.host, dest.scheme)
+	if e != nil {
+		return false
+	}
+	v, e := after.choose(dest.host, dest.scheme)
+	return e == nil && routeKey(u) == routeKey(v)
 }
 
 func sameRoute(before, after Settings, dest destination, port int, additionalPorts ...int) bool {

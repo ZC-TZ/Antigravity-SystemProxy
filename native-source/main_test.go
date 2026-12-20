@@ -134,11 +134,15 @@ func TestSelfForwardingIsRejected(t *testing.T) {
 
 func fixture(t *testing.T, s Settings) (*core, *httptest.Server, string) {
 	t.Helper()
+	return configuredFixture(t, s, Config{Port: 17891, Idle: 5})
+}
+func configuredFixture(t *testing.T, s Settings, cfg Config) (*core, *httptest.Server, string) {
+	t.Helper()
 	root := t.TempDir()
 	file := filepath.Join(root, "settings.json")
 	b, _ := json.Marshal(s)
 	os.WriteFile(file, b, 0600)
-	a := &app{root: root, settingsFile: file, cfg: Config{Port: 17891, Idle: 5}}
+	a := &app{root: root, settingsFile: file, cfg: cfg}
 	c, e := newCore(a)
 	if e != nil {
 		t.Fatal(e)
@@ -198,8 +202,8 @@ func TestRouting(t *testing.T) {
 			t.Fatalf("route got %v %v", u, e)
 		}
 	}
-	if _, e := choose(Settings{true, "socks=localhost:1080", ""}, "example.test", "https", 17891); e == nil {
-		t.Fatal("ambiguous SOCKS accepted")
+	if u, e := choose(Settings{true, "socks=localhost:1080", ""}, "example.test", "https", 17891); e != nil || routeKey(u) != "socks5://localhost:1080" {
+		t.Fatal("SOCKS fallback was not normalized")
 	}
 	if _, e := choose(Settings{true, "http://localhost:7890/ignored-path", ""}, "example.test", "https", 17891); e == nil {
 		t.Fatal("invalid proxy path silently ignored")

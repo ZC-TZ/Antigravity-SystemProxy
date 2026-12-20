@@ -446,7 +446,7 @@ if (-not $portAvailable) {
 $configToWrite = @{application=$appExe;port=$Port}
 if (Test-Path -LiteralPath $installedConfig) {
     $previousConfig = Get-Content -LiteralPath $installedConfig -Raw | ConvertFrom-Json
-    foreach ($field in @('socket_write_metrics','idle_timeout_seconds','proxy_ca_file','max_connections','max_connections_per_destination','max_pending_connections','admission_wait_seconds','health_failures_before_restart','websocket_write_timeout_seconds')) {
+    foreach ($field in @('disable_connect_diagnostics','disable_local_proxy_retry','reuse_running_native','local_proxy_port_grace_seconds','socket_write_metrics','idle_timeout_seconds','proxy_ca_file','max_connections','max_connections_per_destination','max_pending_connections','admission_wait_seconds','health_failures_before_restart','websocket_write_timeout_seconds')) {
         if ($null -ne $previousConfig.$field) { $configToWrite[$field] = $previousConfig.$field }
     }
 }

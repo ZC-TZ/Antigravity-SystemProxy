@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"hash/maphash"
 	"log"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 type tunnel struct {
 	left, right       net.Conn
 	host, scheme, key string
+	grace             *time.Timer // guarded by core.mu
 }
 
 type routeContext struct{}
@@ -37,17 +39,19 @@ type connectionRoute struct {
 type upgradeContext struct{}
 
 type core struct {
+	follow               followMetrics
 	destinationAdmission destinationAdmission
 	history              *historyJournal
 	metrics              diagnostics
+	watchStats           settingsWatchStats
 	admission            sync.RWMutex
 	drainUntil           atomic.Pointer[time.Time]
 	a                    *app
-	state                atomic.Pointer[Settings]
+	state                atomic.Pointer[routeTable]
 	mu                   sync.Mutex
 	tunnels              map[*tunnel]struct{}
 	httpConns            map[*idleConn]*connectionRoute
-	upgrades             map[*idleConn]*idleConn
+	upgrades             map[*idleConn]*tunnel
 	transport            *http.Transport
 	proxy                *httputil.ReverseProxy
 	slots                chan struct{}
@@ -75,18 +79,19 @@ func newCore(a *app) (*core, error) {
 	if wait == 0 {
 		wait = 2
 	}
-	c := &core{a: a, tunnels: map[*tunnel]struct{}{}, httpConns: map[*idleConn]*connectionRoute{}, upgrades: map[*idleConn]*idleConn{}, slots: make(chan struct{}, max), pending: make(chan struct{}, pending), queueWait: time.Duration(wait * float64(time.Second)), stop: make(chan struct{})}
+	c := &core{a: a, tunnels: map[*tunnel]struct{}{}, httpConns: map[*idleConn]*connectionRoute{}, upgrades: map[*idleConn]*tunnel{}, slots: make(chan struct{}, max), pending: make(chan struct{}, pending), queueWait: time.Duration(wait * float64(time.Second)), stop: make(chan struct{})}
 	c.metrics.writeEnabled = a.cfg.SocketWriteMetrics
-	c.state.Store(&s)
+	c.follow.seed = maphash.MakeSeed()
+	c.publishRoutes(a.compileRoutes(s))
 	// Share the admission ceiling instead of hiding an earlier per-key queue.
 	// A bounded 64 KiB writer coalesces chunk framing and upload payload writes;
 	// keep immediate response flushing so small agent events never wait for EOF.
 	c.transport = &http.Transport{Proxy: func(r *http.Request) (*url.URL, error) {
-		s, ok := r.Context().Value(routeContext{}).(Settings)
+		s, ok := r.Context().Value(routeContext{}).(*routeTable)
 		if !ok {
-			s = *c.state.Load()
+			s = c.state.Load()
 		}
-		u, e := choose(s, r.URL.Hostname(), r.URL.Scheme, a.cfg.Port, a.dataPort, a.controlPort)
+		u, e := s.choose(r.URL.Hostname(), r.URL.Scheme)
 		// SOCKS tunnels are established in DialContext so every protocol uses
 		// the same validation, cancellation and bounded handshake. HTTP framing
 		// and connection reuse remain owned by Transport.
@@ -106,9 +111,9 @@ func newCore(a *app) (*core, error) {
 		ctx = context.WithValue(ctx, metricsContext{}, &c.metrics)
 		var chosen *url.URL
 		if dest, ok := ctx.Value(destinationContext{}).(destination); ok {
-			if snapshot, ok := ctx.Value(routeContext{}).(Settings); ok {
+			if snapshot, ok := ctx.Value(routeContext{}).(*routeTable); ok {
 				var e error
-				chosen, e = choose(snapshot, dest.host, dest.scheme, a.cfg.Port, a.dataPort, a.controlPort)
+				chosen, e = snapshot.choose(dest.host, dest.scheme)
 				if e != nil {
 					return nil, e
 				}
@@ -120,7 +125,7 @@ func newCore(a *app) (*core, error) {
 		if socks {
 			raw, e = a.dialTunnel(ctx, address, chosen)
 		} else {
-			raw, e = timedTCP(ctx, network, address)
+			raw, e = a.upstreamTCP(ctx, network, address, chosen)
 		}
 		if e != nil {
 			c.metrics.dialFailures.Add(1)
@@ -136,10 +141,10 @@ func newCore(a *app) (*core, error) {
 			_ = raw.Close()
 			return nil, errors.New("proxy is stopping")
 		}
-		if snapshot, ok := ctx.Value(routeContext{}).(Settings); ok && snapshot != *c.state.Load() {
+		if snapshot, ok := ctx.Value(routeContext{}).(*routeTable); ok && snapshot != c.state.Load() {
 			unchanged := false
 			if dest, ok := ctx.Value(destinationContext{}).(destination); ok {
-				unchanged = sameRoute(snapshot, *c.state.Load(), dest, a.cfg.Port, a.dataPort, a.controlPort)
+				unchanged = sameCompiledRoute(snapshot, c.state.Load(), dest)
 			}
 			if !unchanged {
 				c.mu.Unlock()
@@ -147,15 +152,15 @@ func newCore(a *app) (*core, error) {
 				return nil, errors.New("system proxy changed during HTTP connection setup")
 			}
 		}
-		var direct *connectionRoute
+		var binding *connectionRoute
 		if dest, ok := ctx.Value(destinationContext{}).(destination); ok {
-			if snapshot, ok := ctx.Value(routeContext{}).(Settings); ok {
-				if chosen, e := choose(snapshot, dest.host, dest.scheme, a.cfg.Port, a.dataPort, a.controlPort); e == nil && (chosen == nil || socks) {
-					direct = &connectionRoute{dest, routeKey(chosen)}
+			if snapshot, ok := ctx.Value(routeContext{}).(*routeTable); ok {
+				if chosen, e := snapshot.choose(dest.host, dest.scheme); e == nil && (chosen == nil || socks || dest.scheme == "https") {
+					binding = &connectionRoute{dest, routeKey(chosen)}
 				}
 			}
 		}
-		c.httpConns[tracked] = direct
+		c.httpConns[tracked] = binding
 		c.mu.Unlock()
 		c.dials.Add(1)
 		return &httpUploadConn{tracked}, nil
@@ -170,11 +175,11 @@ func newCore(a *app) (*core, error) {
 			return nil
 		}
 		req := response.Request
-		snapshot, ok := req.Context().Value(routeContext{}).(Settings)
+		snapshot, ok := req.Context().Value(routeContext{}).(*routeTable)
 		if !ok {
 			return nil
 		}
-		u, e := choose(snapshot, req.URL.Hostname(), req.URL.Scheme, a.cfg.Port, a.dataPort, a.controlPort)
+		u, e := snapshot.choose(req.URL.Hostname(), req.URL.Scheme)
 		if e == nil && u != nil && (u.Scheme == "http" || u.Scheme == "https") {
 			c.metrics.authFailures.Add(1)
 			return errProxyAuthentication
@@ -185,20 +190,29 @@ func newCore(a *app) (*core, error) {
 		p.Out.Header.Del("Proxy-Connection")
 		// Incoming trailers are populated only when the streaming body reaches EOF.
 		p.Out.Trailer = p.In.Trailer
-		snapshot := *c.state.Load()
+		snapshot := c.state.Load()
 		dest := destination{p.Out.URL.Hostname(), p.Out.URL.Scheme}
 		ctx := context.WithValue(p.Out.Context(), routeContext{}, snapshot)
 		ctx = context.WithValue(ctx, destinationContext{}, dest)
 		if upgrade, ok := ctx.Value(upgradeContext{}).(*upgradeWriter); ok {
-			if u, e := choose(snapshot, dest.host, dest.scheme, a.cfg.Port, a.dataPort, a.controlPort); e == nil {
+			if u, e := snapshot.choose(dest.host, dest.scheme); e == nil {
 				upgrade.route = &connectionRoute{dest, routeKey(u)}
 			}
 		}
 
 		started := time.Now()
+		wait, _ := ctx.Value(httpWaitKey{}).(*httpWait)
 		var written atomic.Int64
-		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		trace := &httptrace.ClientTrace{GetConn: func(string) {
+			written.Store(0)
+			if wait != nil {
+				wait.headers.Store(0)
+			}
+		}, WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
+				if wait != nil {
+					wait.headers.CompareAndSwap(0, wait.mark())
+				}
 				written.Store(time.Now().UnixNano())
 			}
 		}, GotFirstResponseByte: func() {
@@ -221,58 +235,56 @@ func newCore(a *app) (*core, error) {
 	return c, nil
 }
 
-func (c *core) watch() {
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-c.stop:
-			return
-		case <-ticker.C:
-			s, e := c.a.settings()
-			if e != nil {
-				continue
-			}
-			c.updateSettings(s)
-		}
-	}
-}
-
 func (c *core) updateSettings(s Settings) {
+	if s == c.state.Load().Settings {
+		return
+	}
+	next := c.a.compileRoutes(s)
 	c.mu.Lock()
 	old := c.state.Load()
-	if c.closed.Load() || s == *old {
+	if c.closed.Load() || s == old.Settings {
 		c.mu.Unlock()
 		return
 	}
-	c.state.Store(&s)
+	c.publishRoutes(next)
 	var closing []net.Conn
-	for t := range c.tunnels {
-		u, e := choose(s, t.host, t.scheme, c.a.cfg.Port, c.a.dataPort, c.a.controlPort)
-		if e != nil || routeKey(u) != t.key {
-			closing = append(closing, t.left, t.right)
+	retire := func(t *tunnel) {
+		u, e := next.choose(t.host, t.scheme)
+		if e == nil && routeKey(u) == t.key {
+			c.endGrace(t, &c.metrics.graceReturned)
+			return
 		}
+		if e == nil && c.deferLocalSwitch(t, old, next) {
+			return
+		}
+		c.endGrace(t, &c.metrics.graceCancelled)
+		closing = append(closing, t.left, t.right)
+	}
+	for t := range c.tunnels {
+		retire(t)
+	}
+	for _, t := range c.upgrades {
+		retire(t)
 	}
 	if old.Enabled || s.Enabled {
+		keepShared := sameSharedHTTPPool(old, next)
 		for conn, binding := range c.httpConns {
-			// Direct pool connections and upgraded sockets each have one origin.
+			// Upgraded sockets have their own route and retirement timer.
+			if conn.upgraded {
+				continue
+			}
+			// Direct, SOCKS and tunneled HTTPS connections each have one origin.
 			// Preserve them whenever that origin's effective route is unchanged.
 			if binding != nil {
-				if u, e := choose(s, binding.host, binding.scheme, c.a.cfg.Port, c.a.dataPort, c.a.controlPort); e == nil && routeKey(u) == binding.key {
+				if u, e := next.choose(binding.host, binding.scheme); e == nil && routeKey(u) == binding.key {
 					continue
 				}
+			} else if keepShared {
+				continue
 			}
 			// Proxied HTTP connections may serve multiple origins; retire them
 			// conservatively rather than retaining an obsolete bypass decision.
 			closing = append(closing, conn)
-		}
-	}
-	for front, back := range c.upgrades {
-		for _, conn := range closing {
-			if conn == back {
-				closing = append(closing, front)
-				break
-			}
 		}
 	}
 	c.mu.Unlock()
@@ -364,13 +376,19 @@ func (c *core) close() {
 	close(c.stop)
 	var closing []net.Conn
 	c.mu.Lock()
+	if r := c.state.Load(); r != nil {
+		r.httpDials.stop()
+		r.httpsDials.stop()
+	}
 	for t := range c.tunnels {
+		c.endGrace(t, &c.metrics.graceCancelled)
 		closing = append(closing, t.left, t.right)
 	}
 	for conn := range c.httpConns {
 		closing = append(closing, conn)
 	}
-	for front := range c.upgrades {
+	for front, t := range c.upgrades {
+		c.endGrace(t, &c.metrics.graceCancelled)
 		closing = append(closing, front)
 	}
 	c.mu.Unlock()
@@ -408,12 +426,19 @@ func (c *core) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Proxy cannot forward to itself", http.StatusBadRequest)
 		return
 	}
+	var fo *followObservation
+	if r.Method == http.MethodConnect && !c.a.cfg.DisableConnectDiagnostics {
+		fo = c.observeArrival(r.Host)
+	}
 	admissionKey := ""
 	if c.a.cfg.MaxPerDestination > 0 {
 		admissionKey = destinationAdmissionKey(r)
 	}
 	release, admissionErr := c.requestAdmission(r.Context(), admissionKey)
 	if e := admissionErr; e != nil {
+		if fo != nil {
+			fo.rejected(admissionErr)
+		}
 		if errors.Is(e, errCapacity) || errors.Is(e, errDraining) {
 			w.Header().Set("Retry-After", "1")
 		}
@@ -422,14 +447,14 @@ func (c *core) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	if r.Method == http.MethodConnect {
-		c.connect(w, r)
+		c.connect(w, r, fo)
 		return
 	}
 	if r.URL.Host == "" || (r.URL.Scheme != "http" && r.URL.Scheme != "https") {
 		http.Error(w, "Absolute HTTP URL required", 400)
 		return
 	}
-	if _, e := choose(*c.state.Load(), r.URL.Hostname(), r.URL.Scheme, c.a.cfg.Port, c.a.dataPort, c.a.controlPort); e != nil {
+	if _, e := c.state.Load().choose(r.URL.Hostname(), r.URL.Scheme); e != nil {
 		http.Error(w, "Invalid system proxy configuration", 502)
 		return
 	}
@@ -439,29 +464,37 @@ func (c *core) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(httptrace.WithClientTrace(context.WithValue(r.Context(), upgradeContext{}, tracked), trace))
 		w = tracked
 	}
-	c.proxy.ServeHTTP(w, r)
+	wait := c.metrics.httpWait.register()
+	wait.request = r.Context()
+	defer c.metrics.httpWait.remove(wait)
+	c.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), httpWaitKey{}, wait)))
 }
 
 func (c *core) selfTarget(r *http.Request) bool {
-	host, port := r.URL.Hostname(), r.URL.Port()
+	var host, port string
 	if r.Method == http.MethodConnect {
 		var e error
 		host, port, e = net.SplitHostPort(r.Host)
 		if e != nil {
 			return false
 		}
-	} else if port == "" {
-		port = "80"
-		if r.URL.Scheme == "https" {
-			port = "443"
+	} else {
+		host, port = r.URL.Hostname(), r.URL.Port()
+		if port == "" {
+			port = "80"
+			if r.URL.Scheme == "https" {
+				port = "443"
+			}
 		}
 	}
 	n, _ := strconv.Atoi(port)
-	ip := net.ParseIP(host)
-	return (n == c.a.cfg.Port || n == c.a.dataPort || n == c.a.controlPort) && (strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") || (ip != nil && ip.IsLoopback()))
+	return (n == c.a.cfg.Port || n == c.a.dataPort || n == c.a.controlPort) && loopbackHost(host)
 }
 
-func (c *core) connect(w http.ResponseWriter, r *http.Request) {
+func (c *core) connect(w http.ResponseWriter, r *http.Request, fo *followObservation) {
+	if fo != nil {
+		fo.admitted(time.Now())
+	}
 	host, port, e := net.SplitHostPort(r.Host)
 	if e != nil || host == "" {
 		http.Error(w, "Invalid CONNECT authority", 400)
@@ -472,17 +505,45 @@ func (c *core) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid port", 400)
 		return
 	}
-	snapshot := *c.state.Load()
-	chosen, e := choose(snapshot, host, "https", c.a.cfg.Port, c.a.dataPort, c.a.controlPort)
+	snapshot := c.state.Load()
+	chosen, e := snapshot.choose(host, "https")
+	if fo != nil && e != nil && !fo.since.IsZero() {
+		fo.m.invalid.Add(1)
+	}
 	if e != nil {
 		http.Error(w, "Invalid system proxy configuration", 502)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithValue(r.Context(), metricsContext{}, &c.metrics), 20*time.Second)
 	defer cancel()
-	remote, e := c.a.dialTunnel(ctx, r.Host, chosen)
+	route := routeKey(chosen)
+	if fo != nil {
+		fo.bind(route)
+		if snapshot.signals != nil {
+			fo.signals = &snapshot.signals.direct
+			if chosen != nil {
+				fo.signals = &snapshot.signals.proxy
+			}
+		}
+	}
+	ready := false
+	if fo != nil {
+		defer func() {
+			if !ready {
+				fo.finish(false)
+			}
+		}()
+	}
+	remote, e := c.a.dialTunnel(context.WithValue(ctx, routeContext{}, snapshot), r.Host, chosen)
 	if e != nil {
 		c.metrics.dialFailures.Add(1)
+		if fo != nil && !errors.Is(ctx.Err(), context.Canceled) && !c.closed.Load() && !errors.Is(e, context.Canceled) {
+			if errors.Is(e, errProxyAuthentication) {
+				fo.signals.add(signalAuthFailure, time.Now())
+			} else {
+				fo.signals.add(signalDialFailure, time.Now())
+			}
+		}
 		if errors.Is(e, errProxyAuthentication) {
 			http.Error(w, "Upstream proxy authentication failed", 502)
 			return
@@ -503,24 +564,31 @@ func (c *core) connect(w http.ResponseWriter, r *http.Request) {
 	defer client.Close()
 	activity := &atomic.Int64{}
 	activity.Store(time.Now().UnixNano())
-	observation := &connectionObservation{d: &c.metrics, start: time.Now()}
+	observation := &connectionObservation{d: &c.metrics, start: time.Now(), follow: fo}
 	left := &idleConn{observation: observation, Conn: client, activity: activity, timeout: c.a.idle()}
-	right := &idleConn{observation: observation, upstream: true, Conn: remote, activity: activity, timeout: c.a.idle()}
-	t := &tunnel{left: left, right: right, host: host, scheme: "https", key: routeKey(chosen)}
+	right := &idleConn{observation: observation, upstream: true, trackTunnelRead: true, Conn: remote, activity: activity, timeout: c.a.idle()}
+	t := &tunnel{left: left, right: right, host: host, scheme: "https", key: route}
 	c.mu.Lock()
-	current, e := choose(*c.state.Load(), host, "https", c.a.cfg.Port, c.a.dataPort, c.a.controlPort)
+	current, e := c.state.Load().choose(host, "https")
 	if c.closed.Load() || e != nil || routeKey(current) != t.key {
 		c.mu.Unlock()
 		return
 	}
 	c.tunnels[t] = struct{}{}
 	c.mu.Unlock()
-	defer func() { c.mu.Lock(); delete(c.tunnels, t); c.mu.Unlock() }()
+	defer func() { c.mu.Lock(); c.endGrace(t, &c.metrics.graceEnded); delete(c.tunnels, t); c.mu.Unlock() }()
 	if _, e = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); e != nil {
 		return
 	}
 	if e = rw.Flush(); e != nil {
 		return
 	}
+	ready = true
+	if fo != nil {
+		fo.established(time.Now())
+	}
 	bridge(&bufferedConn{Conn: left, reader: rw.Reader}, right)
+	if fo != nil {
+		fo.finish(true)
+	}
 }

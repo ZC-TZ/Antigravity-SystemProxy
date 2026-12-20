@@ -100,8 +100,11 @@ func closeWrite(c net.Conn) error {
 }
 
 type idleConn struct {
-	observation *connectionObservation
-	upstream    bool
+	upgraded        bool // guarded by core.mu
+	observation     *connectionObservation
+	lastTunnelRead  atomic.Int64
+	trackTunnelRead bool
+	upstream        bool
 	net.Conn
 	activity                    *atomic.Int64
 	timeout                     time.Duration
@@ -207,7 +210,18 @@ func (c *idleConn) Read(p []byte) (int, error) {
 		c.applyLimit(false, c.timeout)
 		n, e := c.Conn.Read(p)
 		if n > 0 {
-			c.activity.Store(time.Now().UnixNano())
+			now := time.Now()
+			c.activity.Store(now.UnixNano())
+			if c.trackTunnelRead {
+				elapsed := now.Sub(c.observation.start)
+				// Store elapsed nanoseconds plus one so zero means no upstream data yet.
+				if c.lastTunnelRead.Swap(int64(elapsed)+1) == 0 {
+					c.observation.d.firstTunnelRead.observe(elapsed)
+					if o := c.observation.follow; o != nil {
+						o.first(now)
+					}
+				}
+			}
 			c.observeIO(n, e, false)
 			return n, e // A Reader may return data and an error together; never discard data.
 		}
@@ -462,7 +476,7 @@ func (a *app) dialTunnel(ctx context.Context, target string, u *url.URL) (net.Co
 	if u != nil {
 		address = u.Host
 	}
-	c, e := timedTCP(ctx, "tcp", address)
+	c, e := a.upstreamTCP(ctx, "tcp", address, u)
 	if e != nil {
 		return nil, e
 	}

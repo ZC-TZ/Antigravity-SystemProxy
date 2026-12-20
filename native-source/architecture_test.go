@@ -65,7 +65,7 @@ func TestRoutingReadinessDoesNotConfuseDisabledProxyWithInvalidConfig(t *testing
 		{Settings{}, true}, {Settings{false, "unsupported://ignored", ""}, true},
 		{Settings{true, "", "*"}, false}, {Settings{true, "127.0.0.1:17891", ""}, false},
 		{Settings{true, "localhost.:17891", ""}, false},
-		{Settings{true, "socks=localhost:1080", ""}, false},
+		{Settings{true, "socks=localhost:1080", ""}, true},
 		{Settings{true, "http=127.0.0.1:7890;https=127.0.0.1:7891", ""}, true},
 	} {
 		if got := validateSettings(tc.s, 17891) == nil; got != tc.valid {

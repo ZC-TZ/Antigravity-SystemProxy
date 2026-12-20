@@ -24,6 +24,18 @@ import (
 
 const applicationUpdateGrace = 2 * time.Minute
 
+// Keep the scope of the experiments separate from the live traffic check.
+func nativeProxyObservation(version string) string {
+	switch version {
+	case "2.40.1":
+		return "windows_port_switch_and_isolated_oauth"
+	case "2.41.1":
+		return "isolated_oauth"
+	default:
+		return "unverified"
+	}
+}
+
 var applicationRegistrationName = regexp.MustCompile(`(?i)^(Google )?Antigravity(?:\s+\d[\w.\-+]*)?$`)
 
 func localApplicationPath(path string) bool {
@@ -283,8 +295,8 @@ func (a *app) waitForApplication(timeout time.Duration, candidates func() []stri
 	}
 }
 
-func (a *app) applicationCheck() error {
-	// This is an explicit diagnostic, not a polling dependency. Do not print
+func (a *app) inspectNative() (nativeReport, bool) {
+	// Only run for diagnostics or opt-in window reuse. Do not print
 	// command lines or inspect the user's tokens/environment; missing Chromium
 	// arguments alone cannot prove that inherited proxy variables were lost.
 	const script = `[Console]::OutputEncoding=New-Object Text.UTF8Encoding
@@ -292,18 +304,50 @@ $ErrorActionPreference='Stop'
 $instances=@(Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" | Where-Object { $_.ExecutablePath -eq $env:AG_APPLICATION_CHECK_PATH -and $_.CommandLine -notmatch '(?:^|\s)--type=' } | ForEach-Object {
     $available=-not [string]::IsNullOrEmpty($_.CommandLine)
     $pattern='(?:^|\s)"?'+[regex]::Escape($env:AG_APPLICATION_CHECK_ARGUMENT)+'"?(?=\s|$)'
-    [pscustomobject]@{pid=$_.ProcessId;command_line_available=$available;expected_proxy_argument_present=($available -and $_.CommandLine -match $pattern);proxy_environment_verified=$false}
+    [pscustomobject]@{pid=$_.ProcessId;command_line_available=$available;expected_proxy_argument_present=($available -and $_.CommandLine -match $pattern);proxy_environment_verified=$false;proxy_override=($_.CommandLine -match '(?:^|\s)"?--(?:proxy-server|proxy-pac-url|no-proxy-server|proxy-auto-detect)(?:=|\s|"|$)')}
 })
-[pscustomobject]@{instances=$instances} | ConvertTo-Json -Depth 4`
+$report=[ordered]@{instances=$instances;agents=0;matching_connections=0;bridge_connections=0;other_external=0;tcp_query_ok=$false;parent=0}
+try {
+  $path=Join-Path (Split-Path -Parent $env:AG_APPLICATION_CHECK_PATH) 'resources\bin\language_server.exe'
+  $agents=@(Get-CimInstance Win32_Process -Filter "Name='language_server.exe'" | Where-Object { $_.ExecutablePath -eq $path -and $_.ParentProcessId -in @($instances.pid) })
+  $report.agents=$agents.Count
+  foreach($agent in $agents) {
+    $report.parent=$agent.ParentProcessId
+    $main=Get-Process -Id $report.parent -ErrorAction Stop
+    if ($main.Path -ne $env:AG_APPLICATION_CHECK_PATH -or $main.StartTime -gt $agent.CreationDate) {throw 'parent changed'}
+    $rows=@(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter ("OwningProcess="+[int]$agent.ProcessId+" AND State=5"))
+    foreach($row in $rows) {
+      $addr=[ipaddress]$row.RemoteAddress
+      if ($addr.IsIPv4MappedToIPv6) { $addr=$addr.MapToIPv4() }
+      if ([ipaddress]::IsLoopback($addr) -and $row.RemotePort -eq [int]$env:AG_CHECK_BRIDGE) { $report.bridge_connections++ }
+      elseif ($row.RemotePort -eq [int]$env:AG_CHECK_PORT -and $addr.ToString() -eq $env:AG_CHECK_ADDRESS) { $report.matching_connections++ }
+      elseif (-not [ipaddress]::IsLoopback($addr)) { $report.other_external++ }
+    }
+    $again=Get-Process -Id $agent.ProcessId -ErrorAction Stop
+    if ($main.HasExited -or $again.Path -ne $path -or [math]::Abs(($again.StartTime-$agent.CreationDate).TotalSeconds) -gt 1) {throw 'process changed'}
+  }
+  $report.tcp_query_ok=$true
+} catch { $report.tcp_query_ok=$false }
+$report | ConvertTo-Json -Depth 4`
+	s, readErr := a.settings()
+	target, port := a.nativeEndpoint(s)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	powershell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 	cmd := exec.CommandContext(ctx, powershell, "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Env = append(os.Environ(), "AG_APPLICATION_CHECK_PATH="+a.cfg.Application, fmt.Sprintf("AG_APPLICATION_CHECK_ARGUMENT=--proxy-server=http://127.0.0.1:%d", a.cfg.Port))
+	cmd.Env = append(cmd.Env, "AG_CHECK_ADDRESS="+target, fmt.Sprintf("AG_CHECK_PORT=%d", port), fmt.Sprintf("AG_CHECK_BRIDGE=%d", a.cfg.Port))
 	data, err := cmd.Output()
-	var processes any
+	var processes nativeReport
 	queryOK := err == nil && len(data) <= 64<<10 && json.Unmarshal(bytes.TrimPrefix(data, []byte{239, 187, 191}), &processes) == nil
+	after, afterErr := a.settings()
+	processes.Observation = processes.classify(queryOK && readErr == nil && afterErr == nil && after == s, port > 0, gatewayConfigured())
+	return processes, queryOK
+}
+
+func (a *app) applicationCheck() error {
+	processes, queryOK := a.inspectNative()
 	_, imageErr := os.Stat(a.cfg.Application)
 	var validPaths []string
 	seen := map[string]bool{}
@@ -319,6 +363,16 @@ $instances=@(Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" | Wh
 	version, _ := applicationPackageVersion(a.cfg.Application)
 	successor, reason := applicationSuccessor(a.cfg.Application, registeredApplicationPaths(), applicationPackageVersion)
 	result["application_package_version"] = version
+	gateway := gatewayConfigured()
+	result["gateway_proxy_env_present"] = gateway
+	if gateway {
+		result["gateway_proxy_notice"] = "This check inherited a gateway setting. It may take precedence over the launcher's HTTPS proxy, including for sign-in. The running application's environment was not inspected."
+	}
+	result["native_proxy_observation_scope"] = nativeProxyObservation(version)
+	result["native_proxy_traffic_verified"] = false
+	result["reuse_running_native"] = a.cfg.ReuseNative
+	result["native_proxy_connection_observed"] = processes.Observation == "system_endpoint_observed"
+	result["native_proxy_scope"] = "Live Agent TCP endpoint only. Configuration source, request success and other components are unverified."
 	result["registered_successor"] = successor
 	result["successor_selection_reason"] = reason
 	return json.NewEncoder(os.Stdout).Encode(result)

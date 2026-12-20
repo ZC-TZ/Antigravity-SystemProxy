@@ -17,22 +17,26 @@ import (
 
 const marker = "Antigravity-SystemProxy-v5"
 
-const revision = "5.30"
+const revision = "5.35"
 
 const healthPath = "/__antigravity_system_proxy_health__"
 
 type Config struct {
-	SocketWriteMetrics bool    `json:"socket_write_metrics,omitempty"`
-	MaxPerDestination  int     `json:"max_connections_per_destination,omitempty"`
-	Application        string  `json:"application"`
-	Port               int     `json:"port"`
-	Idle               float64 `json:"idle_timeout_seconds"`
-	ProxyCA            string  `json:"proxy_ca_file,omitempty"`
-	MaxConnections     int     `json:"max_connections"`
-	MaxPending         int     `json:"max_pending_connections"`
-	QueueWait          float64 `json:"admission_wait_seconds"`
-	HealthFailures     int     `json:"health_failures_before_restart"`
-	WSWrite            float64 `json:"websocket_write_timeout_seconds"`
+	DisableConnectDiagnostics bool    `json:"disable_connect_diagnostics,omitempty"`
+	DisableLocalRetry         bool    `json:"disable_local_proxy_retry,omitempty"`
+	ReuseNative               bool    `json:"reuse_running_native,omitempty"`
+	LocalPortGrace            int     `json:"local_proxy_port_grace_seconds,omitempty"`
+	SocketWriteMetrics        bool    `json:"socket_write_metrics,omitempty"`
+	MaxPerDestination         int     `json:"max_connections_per_destination,omitempty"`
+	Application               string  `json:"application"`
+	Port                      int     `json:"port"`
+	Idle                      float64 `json:"idle_timeout_seconds"`
+	ProxyCA                   string  `json:"proxy_ca_file,omitempty"`
+	MaxConnections            int     `json:"max_connections"`
+	MaxPending                int     `json:"max_pending_connections"`
+	QueueWait                 float64 `json:"admission_wait_seconds"`
+	HealthFailures            int     `json:"health_failures_before_restart"`
+	WSWrite                   float64 `json:"websocket_write_timeout_seconds"`
 }
 
 type Settings struct {
@@ -88,6 +92,9 @@ func loadApp() (*app, error) {
 	}
 	if a.cfg.MaxPerDestination < 0 || a.cfg.MaxPerDestination > a.cfg.MaxConnections {
 		return nil, errors.New("invalid per-destination connection limit")
+	}
+	if a.cfg.LocalPortGrace < 0 || a.cfg.LocalPortGrace > 300 {
+		return nil, errors.New("local_proxy_port_grace_seconds must be between 0 and 300")
 	}
 	if a.cfg.WSWrite < 1 || a.cfg.WSWrite > 3600 {
 		return nil, errors.New("invalid WebSocket write timeout")

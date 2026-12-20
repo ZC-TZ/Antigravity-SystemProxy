@@ -51,7 +51,11 @@ func redactProxyServer(server string) string {
 	sort.Strings(keys)
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
-		parts = append(parts, key+"="+redactProxyEntry(entries[key]))
+		value := entries[key]
+		if key == "socks" && value != "" && !strings.Contains(value, "://") {
+			value = "socks5://" + value
+		}
+		parts = append(parts, key+"="+redactProxyEntry(value))
 	}
 	return strings.Join(parts, ";")
 }

@@ -161,14 +161,14 @@ func (a *app) serve() (serveErr error) {
 			http.Error(w, "Proxy is draining", http.StatusServiceUnavailable)
 			return
 		}
-		if e := validateSettings(*core.state.Load(), a.cfg.Port, a.dataPort, a.controlPort); e != nil {
+		if e := core.state.Load().validate(); e != nil {
 			http.Error(w, "Routing configuration is invalid", http.StatusServiceUnavailable)
 			return
 		}
 		io.WriteString(w, "ready")
 	})
 	mux.HandleFunc("/ready-json", func(w http.ResponseWriter, req *http.Request) {
-		if core.draining() || validateSettings(*core.state.Load(), a.cfg.Port, a.dataPort, a.controlPort) != nil {
+		if core.draining() || core.state.Load().validate() != nil {
 			http.Error(w, "Not ready", 503)
 			return
 		}

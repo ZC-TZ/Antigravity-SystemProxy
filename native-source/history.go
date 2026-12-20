@@ -48,16 +48,19 @@ type historyEvent struct {
 	Faults    *historyFaults        `json:"fault_summary,omitempty"`
 }
 type historyFaults struct {
-	Dial          int64 `json:"dial_failures"`
-	HTTP          int64 `json:"http_forward_failures"`
-	Auth          int64 `json:"proxy_auth_failures"`
-	AcquireEnded  int64 `json:"acquire_ended_without_connection"`
-	QueueTimeout  int64 `json:"queue_timeouts"`
-	QueueRejected int64 `json:"queue_rejections"`
-	UpstreamRead  int64 `json:"upstream_read_errors"`
-	UpstreamWrite int64 `json:"upstream_write_errors"`
-	Idle          int64 `json:"idle_timeouts"`
-	WriteTimeout  int64 `json:"write_timeouts"`
+	ConnectSocketFaults     int64 `json:"connect_socket_faults,omitempty"`
+	FollowSetupFailures     int64 `json:"followup_setup_failures,omitempty"`
+	FollowAdmissionFailures int64 `json:"followup_admission_failures,omitempty"`
+	Dial                    int64 `json:"dial_failures"`
+	HTTP                    int64 `json:"http_forward_failures"`
+	Auth                    int64 `json:"proxy_auth_failures"`
+	AcquireEnded            int64 `json:"acquire_ended_without_connection"`
+	QueueTimeout            int64 `json:"queue_timeouts"`
+	QueueRejected           int64 `json:"queue_rejections"`
+	UpstreamRead            int64 `json:"upstream_read_errors"`
+	UpstreamWrite           int64 `json:"upstream_write_errors"`
+	Idle                    int64 `json:"idle_timeouts"`
+	WriteTimeout            int64 `json:"write_timeouts"`
 }
 
 func (f historyFaults) changed(old historyFaults) bool { return f != old }

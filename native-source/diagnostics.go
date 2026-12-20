@@ -86,13 +86,18 @@ func (s *socketWriteStats) snapshot() map[string]any {
 }
 
 type diagnostics struct {
-	writeEnabled                                             bool
-	clientWrites, upstreamWrites                             socketWriteStats
-	httpAcquire                                              httpAcquireMetrics
-	queue, tcp, handshake, firstByte, responseWait, lifetime durationStats
-	closes                                                   [closeReasonCount]atomic.Int64
-	authFailures, dialFailures, httpFailures, drainTimeouts  atomic.Int64
-	upstreamRead, upstreamWritten, clientRead, clientWritten atomic.Int64
+	upstreamFaults                                                        upstreamFaultStats
+	local                                                                 localRecoveryStats
+	httpWait                                                              httpWaits
+	graceStarted, graceExpired, graceEnded, graceReturned, graceCancelled atomic.Int64
+	writeEnabled                                                          bool
+	firstTunnelRead                                                       durationStats
+	clientWrites, upstreamWrites                                          socketWriteStats
+	httpAcquire                                                           httpAcquireMetrics
+	queue, tcp, handshake, firstByte, responseWait, lifetime              durationStats
+	closes                                                                [closeReasonCount]atomic.Int64
+	authFailures, dialFailures, httpFailures, drainTimeouts               atomic.Int64
+	upstreamRead, upstreamWritten, clientRead, clientWritten              atomic.Int64
 }
 
 func (d *diagnostics) snapshot() map[string]any {
@@ -100,20 +105,25 @@ func (d *diagnostics) snapshot() map[string]any {
 	for i, n := range reasonNames {
 		reasons[n] = d.closes[i].Load()
 	}
-	return map[string]any{"socket_write": map[string]any{"enabled": d.writeEnabled, "to_client": d.clientWrites.snapshot(), "to_upstream": d.upstreamWrites.snapshot(), "scope": "completed socket Write attempts and current calls; includes TLS/scheduling; excludes write-lock wait; kernel acceptance, not remote delivery"}, "scope": "process lifetime; aggregate socket observations, not business acknowledgements", "duration_bucket_upper_ms": []any{1, 10, 100, 1000, 10000, 60000, "+Inf"}, "queue_wait": d.queue.snapshot(), "http_connection_acquire": d.httpAcquire.snapshot(), "tcp_connect": d.tcp.snapshot(), "proxy_handshake": d.handshake.snapshot(), "request_to_first_response_byte": d.firstByte.snapshot(), "request_written_to_first_response_byte": d.responseWait.snapshot(), "connection_lifetime": d.lifetime.snapshot(), "connection_closes": reasons, "dial_failures": d.dialFailures.Load(), "http_forward_failures": d.httpFailures.Load(), "proxy_auth_failures": d.authFailures.Load(), "drain_timeouts": d.drainTimeouts.Load(), "upstream_bytes_read": d.upstreamRead.Load(), "upstream_bytes_written": d.upstreamWritten.Load(), "client_bytes_read": d.clientRead.Load(), "client_bytes_written": d.clientWritten.Load()}
+	return map[string]any{"connect_ready_to_first_upstream_read": d.firstTunnelRead.snapshot(), "socket_write": map[string]any{"enabled": d.writeEnabled, "to_client": d.clientWrites.snapshot(), "to_upstream": d.upstreamWrites.snapshot(), "scope": "completed socket Write attempts and current calls; includes TLS/scheduling; excludes write-lock wait; kernel acceptance, not remote delivery"}, "scope": "process lifetime; aggregate socket observations, not business acknowledgements", "duration_bucket_upper_ms": []any{1, 10, 100, 1000, 10000, 60000, "+Inf"}, "queue_wait": d.queue.snapshot(), "http_connection_acquire": d.httpAcquire.snapshot(), "tcp_connect": d.tcp.snapshot(), "proxy_handshake": d.handshake.snapshot(), "request_to_first_response_byte": d.firstByte.snapshot(), "request_written_to_first_response_byte": d.responseWait.snapshot(), "connection_lifetime": d.lifetime.snapshot(), "connection_closes": reasons, "dial_failures": d.dialFailures.Load(), "http_forward_failures": d.httpFailures.Load(), "proxy_auth_failures": d.authFailures.Load(), "drain_timeouts": d.drainTimeouts.Load(), "upstream_bytes_read": d.upstreamRead.Load(), "upstream_bytes_written": d.upstreamWritten.Load(), "client_bytes_read": d.clientRead.Load(), "client_bytes_written": d.clientWritten.Load()}
 }
 
 type metricsContext struct{}
 type connectionObservation struct {
-	d      *diagnostics
-	start  time.Time
-	reason atomic.Uint32
-	once   sync.Once
+	follow        *followObservation
+	reportedFault atomic.Bool
+	d             *diagnostics
+	start         time.Time
+	reason        atomic.Uint32
+	once          sync.Once
 }
 
 func (o *connectionObservation) note(r uint32) {
 	if o != nil {
 		o.reason.CompareAndSwap(0, r)
+		if o.follow != nil {
+			o.follow.note(r)
+		}
 	}
 }
 func (o *connectionObservation) finish() {
@@ -143,6 +153,17 @@ func (c *idleConn) observeIO(n int, e error, write bool) {
 	}
 	if e == nil || errors.Is(e, net.ErrClosed) {
 		return
+	}
+	// A client FIN can precede a real upstream failure while the reply is
+	// still outstanding. Count it independently of the first close reason.
+	if c.upstream && !errors.Is(e, io.EOF) && !c.observation.reportedFault.Load() {
+		reason := c.observation.reason.Load()
+		if reason != closeRoute && reason != closeShutdown && !c.observation.reportedFault.Swap(true) {
+			d.upstreamFaults.observe(e)
+			if o := c.observation.follow; o != nil && o.retired.Load() == 0 && (reason == 0 || reason == closeClientEOF) {
+				o.classify(e)
+			}
+		}
 	}
 	r := closeClientRead
 	if c.upstream {

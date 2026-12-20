@@ -108,5 +108,9 @@ func (t observedHTTPTransport) RoundTrip(r *http.Request) (*http.Response, error
 	trace := &httptrace.ClientTrace{GetConn: o.getConn, GotConn: o.gotConn}
 	// WithClientTrace composes existing hooks, including WebSocket tracking.
 	r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
-	return t.base.RoundTrip(r)
+	resp, err := t.base.RoundTrip(r)
+	if w, ok := r.Context().Value(httpWaitKey{}).(*httpWait); ok {
+		w.response(resp)
+	}
+	return resp, err
 }

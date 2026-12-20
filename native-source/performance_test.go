@@ -9,8 +9,23 @@ import (
 	"testing"
 )
 
-func BenchmarkRouting(b *testing.B) {
+func benchmarkSettings() Settings {
 	s := Settings{true, "127.0.0.1:7890", "localhost;127.*;192.168.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;<local>"}
+	return s
+}
+
+func BenchmarkCompiledRouting(b *testing.B) {
+	r := (&app{cfg: Config{Port: 17891}}).compileRoutes(benchmarkSettings())
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, e := r.choose("oauth2.googleapis.com", "https"); e != nil {
+			b.Fatal(e)
+		}
+	}
+}
+
+func BenchmarkRouting(b *testing.B) {
+	s := benchmarkSettings()
 	b.ReportAllocs()
 	for b.Loop() {
 		if _, e := choose(s, "oauth2.googleapis.com", "https", 17891); e != nil {

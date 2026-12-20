@@ -17,6 +17,12 @@ import (
 	"unsafe"
 )
 
+// Only expose presence, never the gateway address or userinfo. This signal
+// describes the reporting process, not a separately launched app instance.
+func gatewayConfigured() bool {
+	return strings.TrimSpace(os.Getenv("AGY_LLM_GATEWAY_PROXY_URL")) != ""
+}
+
 func proxyEnvironment(parent []string, port int) []string {
 	env := []string{}
 	for _, pair := range parent {
@@ -49,6 +55,9 @@ func (a *app) launch(args []string) error {
 	}
 	if err := a.refreshExistingApplication(registeredApplicationPaths, applicationPackageVersion, applicationPresent); err != nil {
 		return err
+	}
+	if len(args) == 0 && a.reuseNativeWindow() {
+		return nil
 	}
 	if e := a.ensure(); e != nil {
 		return e
@@ -190,7 +199,7 @@ func run() error {
 				}
 			}
 		}
-		return json.NewEncoder(os.Stdout).Encode(map[string]any{"application_following": a.followerRunning(), "application_exit_grace_seconds": int(applicationGrace / time.Second), "bridge_running": running, "routing_config_valid": routingErr == nil, "ready": running && routingErr == nil && workerStateReadOK && !draining, "draining": draining, "worker_state_read_ok": workerStateReadOK, "application": a.cfg.Application, "application_exists": ae == nil, "port": a.cfg.Port, "system_proxy": systemProxy, "settings_read_ok": settingsReadOK, "version": marker, "revision": revision, "root": a.root, "idle_timeout_seconds": a.cfg.Idle, "max_connections": a.cfg.MaxConnections, "max_connections_per_destination": a.cfg.MaxPerDestination, "max_pending_connections": a.cfg.MaxPending, "admission_wait_seconds": a.cfg.QueueWait, "health_failures_before_restart": a.cfg.HealthFailures, "websocket_write_timeout_seconds": a.cfg.WSWrite})
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"connect_diagnostics_enabled": !a.cfg.DisableConnectDiagnostics, "gateway_proxy_env_present": gatewayConfigured(), "application_following": a.followerRunning(), "application_exit_grace_seconds": int(applicationGrace / time.Second), "bridge_running": running, "routing_config_valid": routingErr == nil, "ready": running && routingErr == nil && workerStateReadOK && !draining, "draining": draining, "worker_state_read_ok": workerStateReadOK, "application": a.cfg.Application, "application_exists": ae == nil, "port": a.cfg.Port, "system_proxy": systemProxy, "settings_read_ok": settingsReadOK, "version": marker, "revision": revision, "root": a.root, "idle_timeout_seconds": a.cfg.Idle, "max_connections": a.cfg.MaxConnections, "max_connections_per_destination": a.cfg.MaxPerDestination, "max_pending_connections": a.cfg.MaxPending, "admission_wait_seconds": a.cfg.QueueWait, "health_failures_before_restart": a.cfg.HealthFailures, "websocket_write_timeout_seconds": a.cfg.WSWrite, "local_proxy_port_grace_seconds": a.cfg.LocalPortGrace})
 	default:
 		return a.launch(os.Args[1:])
 	}
